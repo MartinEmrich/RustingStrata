@@ -3201,6 +3201,163 @@ mod tests {
         }
     }
 
+    /// `attn_prefill_gather` alone at serving shapes: a 4096-token chunk at `STRATA_BENCH_POS` (24576), cell lists
+    /// as `qsa_select` writes them (top/4 blocks of four consecutive cells, blocks pseudo-random).
+    /// `STRATA_BENCH_DEVICE` the card, `STRATA_BENCH_NH`/`STRATA_BENCH_NKV` the head counts, `STRATA_BENCH_TOPS`
+    /// the cell counts a row (default "512,2048").
+    #[test]
+    #[ignore]
+    fn bench_attn_prefill_gather() {
+        let dev: usize = std::env::var("STRATA_BENCH_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let Ok(g) = Gpu::new(dev) else { eprintln!("skipping: no HIP device {dev}"); return };
+        let b: &dyn Backend = &g;
+        let env_usize = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (nh, nkv, hd) = (env_usize("STRATA_BENCH_NH", 32), env_usize("STRATA_BENCH_NKV", 4), 256usize);
+        let (t, pos) = (4096usize, env_usize("STRATA_BENCH_POS", 24576));
+        let scale = 1.0 / (hd as f32).sqrt();
+        let q: Vec<f32> = (0..t * nh * hd).map(|_| 0.05).collect();
+        let rows = pos + t;
+        let gq = g.alloc(4 * q.len()).unwrap();
+        let gk = g.alloc(2 * rows * nkv * hd).unwrap();
+        let gv = g.alloc(2 * rows * nkv * hd).unwrap();
+        let go = g.alloc(4 * t * nh * hd).unwrap();
+        let gst = g.alloc(8).unwrap();
+        b.put(&q, &gq, 0).unwrap();
+        b.put(&[pos as i32, 0], &gst, 0).unwrap();
+        let tops = std::env::var("STRATA_BENCH_TOPS").unwrap_or_else(|_| "512,2048".into());
+        for top in tops.split(',').map(|s| s.trim().parse::<usize>().unwrap()) {
+            let sst = 1 + top + 4;
+            let mut sel: Vec<i32> = Vec::with_capacity(t * sst);
+            let mut stt = 7u32 + top as u32;
+            for _ in 0..t {
+                sel.push(top as i32);
+                for _ in 0..top / 4 {
+                    stt = stt.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let blk = ((stt >> 8) as usize).min(usize::MAX - 3) % rows.div_ceil(4) * 4;
+                    sel.extend([blk, blk + 1, blk + 2, blk + 3].map(|c| c.min(rows - 1) as i32));
+                }
+                sel.extend([0i32; 4]);
+            }
+            let gs = g.alloc(4 * t * sst).unwrap();
+            b.put(&sel, &gs, 0).unwrap();
+            let run = || b.attn_prefill_gather(gq.addr(), gk.addr(), gv.addr(), 0, go.addr(), gst.addr(), t, nh, nkv, hd, scale, gs.addr(), sst);
+            for _ in 0..4 { run().unwrap(); }
+            g.sync().unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..20 { run().unwrap(); }
+            g.sync().unwrap();
+            let us = 1e6 * t0.elapsed().as_secs_f64() / 20.0;
+            let macs = 2.0 * top as f64 * (nh * hd) as f64 * t as f64;
+            eprintln!("gather bench nh {nh} nkv {nkv} pos {pos} top {top}: {:.0} us a {}-token chunk ({:.1} GMAC/s, {:.1} GB/s f16)",
+                      us, t, macs / (us * 1e3), (t * top * nkv * 2 * hd * 2) as f64 / (us * 1e3));
+        }
+    }
+
+    /// `qsa_select`'s cell lists against the CPU reference (`ops::top_k` with ties to the lower block, then the
+    /// tail cells): random scores with forced duplicates, 64 rows with per-row block counts above `top`.
+    #[test]
+    fn qsa_select_matches() {
+        let Ok(g) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let b: &dyn Backend = &g;
+        let (rows, pos0, nbs, top) = (64usize, 4000usize, 1024usize, 64usize);
+        let sst = 1 + 4 * top + 4;
+        let mut stt = 7u32;
+        let mut rnd = || { stt = stt.wrapping_mul(1664525).wrapping_add(1013904223); ((stt >> 8) as f32) / 16777216.0 };
+        let mut score: Vec<f32> = (0..rows * nbs).map(|_| rnd()).collect();
+        for r in 0..rows {
+            for i in (r..nbs).step_by(7) { score[r * nbs + i] = 0.5; }
+        }
+        let gsc = g.alloc(4 * rows * nbs).unwrap();
+        let gsel = g.alloc(4 * rows * sst).unwrap();
+        let gst = g.alloc(8).unwrap();
+        b.put(&score, &gsc, 0).unwrap();
+        b.put(&[pos0 as i32, 0], &gst, 0).unwrap();
+        let sel = || -> anyhow::Result<()> {
+            launch!(&g, "qsa_select", cfg((rows as u32, 1), 1024, 0),
+                    gsc.addr(), gsel.addr(), 0u64, gst.addr(), 0i32, nbs as i32, top as i32, sst as i32, 0i32, 0i32);
+            Ok(())
+        };
+        sel().unwrap();
+        let out = b.get::<i32>(&gsel, 0, rows * sst).unwrap();
+        for r in 0..rows {
+            let pos = pos0 + r;
+            let nb = (pos + 1) / 4;
+            let mut blocks = crate::ops::top_k(&score[r * nbs..r * nbs + nb], top);
+            blocks.sort_unstable();
+            let want: Vec<i32> = blocks.iter().flat_map(|bl| (4 * bl..4 * bl + 4).map(|c| c as i32))
+                .chain((4 * nb..pos + 1).map(|p| p as i32)).collect();
+            let row = &out[r * sst..r * sst + 1 + want.len()];
+            assert_eq!(row[0] as usize, want.len(), "row {r} count");
+            assert_eq!(&row[1..], want.as_slice(), "row {r} cells");
+        }
+    }
+
+    /// `qsa_score` and `qsa_select` alone at prefill chunk shapes: 4096 rows at `STRATA_BENCH_POS` (24576),
+    /// `nbs = STRATA_BENCH_CTX / 4` (32768), `STRATA_BENCH_TOP` blocks kept (512). Queries, pool and scores random.
+    #[test]
+    #[ignore]
+    fn bench_qsa_select() {
+        let dev: usize = std::env::var("STRATA_BENCH_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let Ok(g) = Gpu::new(dev) else { eprintln!("skipping: no HIP device {dev}"); return };
+        let b: &dyn Backend = &g;
+        let env_usize = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (rows, pos, top) = (4096usize, env_usize("STRATA_BENCH_POS", 24576), env_usize("STRATA_BENCH_TOP", 512));
+        let nbs = env_usize("STRATA_BENCH_CTX", 32768) / 4;
+        let sst = 1 + 4 * top + 4;
+        let mut stt = 7u32;
+        let mut rnd = || { stt = stt.wrapping_mul(1664525).wrapping_add(1013904223); ((stt >> 8) as f32) / 16777216.0 };
+        let q: Vec<f32> = (0..rows * 512).map(|_| rnd() - 0.5).collect();
+        let pool: Vec<f32> = (0..nbs * 128).map(|_| rnd() - 0.5).collect();
+        let gq = g.alloc(4 * q.len()).unwrap();
+        let gp = g.alloc(4 * pool.len()).unwrap();
+        let gs = g.alloc(4 * rows * nbs).unwrap();
+        let gsel = g.alloc(4 * rows * sst).unwrap();
+        let gst = g.alloc(8).unwrap();
+        b.put(&q, &gq, 0).unwrap();
+        b.put(&pool, &gp, 0).unwrap();
+        b.put(&[pos as i32, 0], &gst, 0).unwrap();
+        let score = || -> anyhow::Result<()> {
+            launch!(&g, "qsa_score", cfg((64, (rows / 8) as u32), 256, 0),
+                    gq.addr(), gp.addr(), gs.addr(), gst.addr(), 0i32, rows as i32, nbs as i32, top as i32);
+            Ok(())
+        };
+        let select = || -> anyhow::Result<()> {
+            launch!(&g, "qsa_select", cfg((rows as u32, 1), 1024, 0),
+                    gs.addr(), gsel.addr(), 0u64, gst.addr(), 0i32, nbs as i32, top as i32, sst as i32, 0i32, 0i32);
+            Ok(())
+        };
+        // `STRATA_BENCH_BATCH` = serve's pattern: a small row count per launch (QSA_ROWS 64), the score buffer reused.
+        let batch = env_usize("STRATA_BENCH_BATCH", 0);
+        let (brows, nb) = (batch.max(1), rows / batch.max(1));
+        let (score, select) = if batch == 0 { (Box::new(score) as Box<dyn Fn() -> anyhow::Result<()>>, Box::new(select) as Box<dyn Fn() -> anyhow::Result<()>>) } else {
+            (Box::new(|| -> anyhow::Result<()> {
+                for q in 0..nb {
+                    launch!(&g, "qsa_score", cfg((64, (brows / 8) as u32), 256, 0),
+                            gq.addr() + (4 * q * brows * 512) as u64, gp.addr(), gs.addr(), gst.addr(), (q * brows) as i32,
+                            brows as i32, nbs as i32, top as i32);
+                }
+                Ok(())
+            }) as Box<dyn Fn() -> anyhow::Result<()>>,
+             Box::new(|| -> anyhow::Result<()> {
+                for q in 0..nb {
+                    launch!(&g, "qsa_select", cfg((brows as u32, 1), 1024, 0),
+                            gs.addr(), gsel.addr(), 0u64, gst.addr(), (q * brows) as i32, nbs as i32, top as i32,
+                            sst as i32, 0i32, 0i32);
+                }
+                Ok(())
+            }) as Box<dyn Fn() -> anyhow::Result<()>>)
+        };
+        let runs: [(&str, &dyn Fn() -> anyhow::Result<()>); 2] = [("score", &score), ("select", &select)];
+        for (label, run) in runs {
+            for _ in 0..4 { run().unwrap(); }
+            g.sync().unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..20 { run().unwrap(); }
+            g.sync().unwrap();
+            eprintln!("qsa bench rows {rows} pos {pos} nbs {nbs} top {top} {label}: {:.0} us", 1e6 * t0.elapsed().as_secs_f64() / 20.0);
+        }
+    }
+
     /// The chunk kernel and the merge split apart at large row counts: which half owns the 580 us at 22.5k rows?
     #[test]
     #[ignore]

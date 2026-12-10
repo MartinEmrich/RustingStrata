@@ -1561,6 +1561,8 @@ impl<'a> GpuModel<'a> {
         let pf_rows = if auto.is_some() && pf_arena.is_some() { pf_max } else { pf.as_ref().map_or(0, |p| p.chunk) };
         let qsa = if qsa_on {
             let (top, nbs) = (c.idx_top_k / QSA_POOL, ctx / QSA_POOL);
+            crate::detail!("qsa: {top} of {nbs} blocks kept a row ({} cells), attention {} heads on {} KV heads of {}",
+                       c.idx_top_k, c.n_head, c.n_head_kv, c.head_dim);
             let (sst, mw) = (1 + c.idx_top_k + QSA_POOL, (nbs + 1).div_ceil(32));
             let rows = pf_rows.next_multiple_of(64);
             // Decode reads cell-list rows 0 .. TMAX; a prefill chunk (STRATA_QSA_GATHER) writes one row a token, so the

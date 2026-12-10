@@ -8225,28 +8225,36 @@ __device__ __forceinline__ void attn_prefill_gather_t(const float* q, const u16*
         for (int d = 0; d < PER; d++) acc[i][d] = 0.0f;
     for (int c0 = 0; c0 < n; c0 += C) {
         // This warp's J cells of the chunk: each lane the 8 dims at lane * 8 (ascending dims, as attn_decode_t).
-        unsigned kr[J][PER / 2];
-        float kf[J][PER];
+        // Loads in batches of four, as in ink_attn_128_g3: the scattered cell rows are the kernel's latency source
+        // (q8 KV barely helps the gather time), so four loads must be in flight before their products consume them.
+        // Eight measured slower on gfx1101: the acc[G][PER] registers leave no room for the wider batches.
 #pragma unroll
-        for (int j = 0; j < J; j++) {
-            int t = c0 + w * J + j;
-            for (int d = 0; d < PER / 2; d++) kr[j][d] = 0;
-            if (t < n) {
-                size_t r = ((size_t)cell(t) * nkv + kvh) * hd + lane * PER;
-                ldkv<K_MODE, PER, TQ_KBITS>(kc, r, hd, kr[j]);
+        for (int g0 = 0; g0 < J; g0 += 4) {
+            unsigned kr[4][PER / 2];
+#pragma unroll
+            for (int b = 0; b < 4; b++) {
+                int t = c0 + w * J + g0 + b;
+                for (int d = 0; d < PER / 2; d++) kr[b][d] = 0;
+                if (t < n) {
+                    size_t r = ((size_t)cell(t) * nkv + kvh) * hd + lane * PER;
+                    ldkv<K_MODE, PER, TQ_KBITS>(kc, r, hd, kr[b]);
+                }
             }
-            for (int d = 0; d < PER; d++) kf[j][d] = hraw(kr[j], d);
+#pragma unroll
+            for (int b = 0; b < 4; b++) {
+                float kf[PER];
+#pragma unroll
+                for (int d = 0; d < PER; d++) kf[d] = hraw(kr[b], d);
+#pragma unroll
+                for (int i = 0; i < G; i++) {
+                    float s = 0.0f;
+                    for (int d = 0; d < PER; d++) s += sq[i * hd + lane * PER + d] * kf[d];
+                    s = warp_sum(s);
+                    int t = c0 + w * J + g0 + b;
+                    if (lane == 0) ss[i * C + w * J + g0 + b] = t < n ? s * scale : -INFINITY;
+                }
+            }
         }
-#pragma unroll
-        for (int j = 0; j < J; j++)
-#pragma unroll
-            for (int i = 0; i < G; i++) {
-                float s = 0.0f;
-                for (int d = 0; d < PER; d++) s += sq[i * hd + lane * PER + d] * kf[j][d];
-                s = warp_sum(s);
-                int t = c0 + w * J + j;
-                if (lane == 0) ss[i * C + w * J + j] = t < n ? s * scale : -INFINITY;
-            }
         __syncthreads();
         // Online softmax: warp w owns heads w, w + W, ...; it reads all C cells the four warps wrote.
         for (int i = w; i < G; i += W) {
@@ -8261,18 +8269,28 @@ __device__ __forceinline__ void attn_prefill_gather_t(const float* q, const u16*
 #pragma unroll
         for (int i = 0; i < G; i++)
             for (int d = 0; d < PER; d++) acc[i][d] *= sc[i];
+        // Same batching for the V walk: four cell rows in flight before their products run.
 #pragma unroll
-        for (int j = 0; j < J; j++) {
-            int t = c0 + w * J + j;
-            if (t >= n) continue;
-            unsigned vr[PER / 2];
-            size_t r = ((size_t)cell(t) * nkv + kvh) * hd + lane * PER;
-            ldkv<V_MODE, PER, TQ_VBITS>(vc, r, hd, vr);
-            float e[G];
-            for (int i = 0; i < G; i++) e[i] = ss[i * C + w * J + j];
+        for (int g0 = 0; g0 < J; g0 += 4) {
+            unsigned vr[4][PER / 2]; bool ok[4];
 #pragma unroll
-            for (int i = 0; i < G; i++)
-                for (int d = 0; d < PER; d++) acc[i][d] += e[i] * hraw(vr, d);
+            for (int b = 0; b < 4; b++) {
+                int t = c0 + w * J + g0 + b;
+                ok[b] = t < n;
+                if (ok[b]) {
+                    size_t r = ((size_t)cell(t) * nkv + kvh) * hd + lane * PER;
+                    ldkv<V_MODE, PER, TQ_VBITS>(vc, r, hd, vr[b]);
+                }
+            }
+#pragma unroll
+            for (int b = 0; b < 4; b++) {
+                if (!ok[b]) continue;
+                float e[G];
+                for (int i = 0; i < G; i++) e[i] = ss[i * C + w * J + g0 + b];
+#pragma unroll
+                for (int i = 0; i < G; i++)
+                    for (int d = 0; d < PER; d++) acc[i][d] += e[i] * hraw(vr[b], d);
+            }
         }
         __syncthreads();
     }
@@ -8352,7 +8370,7 @@ __device__ __forceinline__ float qsa_dot4(float4 a, float4 b) { return a.x * b.x
 
 // grid = (64, ceil(rows / 8)), block = 256: warp w of CTA (x, y) scores blocks x * 8 + w, + 512, ... for query rows
 // 8y .. 8y + 7 (row r at position step[0] + r0 + r, QSA_H normed and roped heads of QSA_D at q + r * QSA_H * QSA_D)
-// into score[r * nbs + b]; the 8 rows share each pool read.
+// into score[r * nbs + b]; rows outer so the pool loads pipeline across the shuffle chains.
 extern "C" __global__ void qsa_score(const float* q, const float* pool, float* score, const int* step, int r0, int rows,
                                      int nbs, int top) {
     __shared__ float4 sq[8 * QSA_H * QSA_D / 4];
@@ -8361,14 +8379,15 @@ extern "C" __global__ void qsa_score(const float* q, const float* pool, float* s
     if (nbm <= top) return;
     for (int i = threadIdx.x; i < n * QSA_H * QSA_D / 4; i += blockDim.x) sq[i] = ((const float4*)(q + (size_t)r1 * QSA_H * QSA_D))[i];
     __syncthreads();
-    for (int b = blockIdx.x * 8 + w; b < nbm; b += gridDim.x * 8) {
-        float4 k = *(const float4*)(pool + (size_t)b * QSA_D + 4 * lane);
-        for (int j = 0; j < n; j++) {
-            int nb = (p0 + j + 1) / 4;
-            if (nb <= top || b >= nb) continue;
+    for (int j = 0; j < n; j++) {
+        int nb = (p0 + j + 1) / 4;
+        if (nb <= top) continue;
+        const float4* qj = sq + j * QSA_H * (QSA_D / 4);
+        for (int b = blockIdx.x * 8 + w; b < nb; b += gridDim.x * 8) {
+            float4 k = *(const float4*)(pool + (size_t)b * QSA_D + 4 * lane);
             float s = 0.0f;
             for (int h = 0; h < QSA_H; h++) {
-                float4 qv = sq[(j * QSA_H + h) * (QSA_D / 4) + lane];
+                float4 qv = qj[h * (QSA_D / 4) + lane];
                 s += fmaxf(warp_sum(qsa_dot4(qv, k)), 0.0f);
             }
             if (lane == 0) score[(size_t)(r1 + j) * nbs + b] = s / sqrtf((float)QSA_D);
@@ -8453,19 +8472,24 @@ extern "C" __global__ void __launch_bounds__(1024) qsa_select(const float* score
         return;
     }
     // Radix select, 8 bits a pass from the top: thr = the top-th largest bits, kk = how many equal to thr to take.
-    __shared__ int hist[256];
+    // The histogram is per warp (1024 threads = 32 wave32 warps): one shared copy takes ~1024 colliding atomics a
+    // pass at nb 8192 (the bulk of this kernel's cost); 32 bank-spread copies keep the counts exact.
+    __shared__ int hist[32][256];
     __shared__ unsigned sthr;
     __shared__ int skk;
+    const int warp = tid >> 5;
     unsigned thr = 0, hi = 0;
     int kk = top;
     for (int sh = 24; sh >= 0; sh -= 8) {
-        for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
+        for (int i = tid; i < 32 * 256; i += blockDim.x) hist[i >> 8][i & 255] = 0;
         __syncthreads();
-        for (int i = lo + tid; i < nb; i += blockDim.x) if ((u[i] & hi) == thr) atomicAdd(&hist[(u[i] >> sh) & 255], 1);
+        for (int i = lo + tid; i < nb; i += blockDim.x) if ((u[i] & hi) == thr) atomicAdd(&hist[warp][(u[i] >> sh) & 255], 1);
+        __syncthreads();
+        if (tid < 256) { int c = 0; for (int k = 0; k < 32; k++) c += hist[k][tid]; hist[0][tid] = c; }
         __syncthreads();
         if (tid == 0) {
             int bin = 255;
-            for (; bin > 0 && kk > hist[bin]; bin--) kk -= hist[bin];
+            for (; bin > 0 && kk > hist[0][bin]; bin--) kk -= hist[0][bin];
             sthr = thr | (unsigned)bin << sh; skk = kk;
         }
         __syncthreads();
